@@ -1,0 +1,147 @@
+# omarchy-notification-center
+
+A notification center for the [Omarchy](https://omarchy.org/) shell: a bell in
+the bar that opens a panel of notification history, with per-entry delete and
+a clear-all button. History stays until you remove it by hand.
+
+Built 2026-08-27 against omarchy `4.0.0.r1842.g9d02bb0-1`.
+
+## What it is, honestly
+
+This is not a standalone widget. It is a clone of Omarchy's built-in
+`omarchy.notifications` plugin (made with `omarchy plugin clone`, the supported
+customization path) with the notification center added on top. The clone
+replaces the built-in notification daemon at runtime.
+
+That shape was forced by the requirements. The stock daemon owns the history
+store and trims it to 10 entries on every write. A separate widget could only
+ever read those 10 files and could not stop the trimming, so "preserve history
+until I clear it" required changing the daemon itself. Cloning is how Omarchy
+says to do that: the packaged copy in `/usr/share/omarchy/` is never edited,
+and deleting the clone restores stock behavior.
+
+## What this touches on the system
+
+Nothing in `/usr/share/omarchy/` (core, package-owned) is modified. The full
+footprint:
+
+- `~/.config/omarchy/plugins/apurva.notifications` — a symlink to this repo.
+  The shell discovers the plugin here.
+- `~/.config/omarchy/shell.json` — three additions, all plain config:
+  - `{"id": "apurva.notifications"}` in `bar.layout.right` (the bell),
+  - `{"id": "apurva.notifications"}` in `plugins[]` and
+    `"omarchy.notifications"` in `disabledPlugins[]` (written by
+    `omarchy plugin clone`; this is what swaps the daemon),
+  - `cloneSourceRestores` bookkeeping, also written by the clone tool.
+- `~/.local/state/omarchy/notifications/` — runtime data the stock daemon
+  already used (history files, image copies). Not config, survives either way.
+
+## Using it
+
+- Left-click the bell: open or close the panel.
+- Hover a card, click the ✕: delete that one entry (file, image copies, row).
+- Clear all: empty the whole history.
+- Click a card: focus the sending app's window.
+- Right-click the bell: toggle Do Not Disturb. The bell shows a slashed glyph
+  while DND is on.
+- The panel refreshes itself while open when new notifications get archived.
+
+Toasts, DND rules, and the stock keybindings (Super+comma family) behave
+exactly as before. Super+Shift+Alt+comma still replays the last 10 entries as
+toasts; the panel is where the full history lives.
+
+CLI:
+
+```bash
+omarchy-shell notification-center toggle          # open/close the panel
+omarchy-shell notifications clear                 # clear all history
+omarchy-shell notifications removeHistory <stem>  # delete one entry;
+                                                  # stem = file name without .json,
+                                                  # e.g. 1787848508512-2
+```
+
+Optional keybinding, in `~/.config/hypr/bindings.lua`:
+
+```lua
+o.bind("SUPER + N", "Notification center", "omarchy-shell notification-center toggle")
+```
+
+## Changes vs stock
+
+The stock plugin already persisted every notification to
+`~/.local/state/omarchy/notifications/history/`, one JSON file each. This
+clone keeps all of that machinery and changes:
+
+- `Service.qml`
+  - `historyLimit` 10 → 200. Retention is manual-clear now; the cap only
+    stops the state dir from growing forever.
+  - New `replayLimit: 10` so the toast replay keeps its old size instead of
+    inheriting the raised cap.
+  - New `historyModel` (a ListModel on the service, shared by every
+    monitor's panel), filled by a directory read that goes through the same
+    serialized file-job queue as all other history mutations, so reads are
+    always ordered after the writes that made them necessary.
+  - New `historyMutated()` signal, emitted when a toast archives or a
+    DND-silenced notification is written. Open panels listen and re-read.
+  - New `deleteHistoryEntry(timestamp, originalId)`: removes the model row
+    and deletes the entry's JSON file and image copies.
+  - New IPC method `removeHistory(stem)` on the existing `notifications`
+    target, calling the same function.
+- `NotificationCenter.qml` (new file, the `barWidget` entry point): bell
+  button plus the panel. Reuses the stock `NotificationCard` for rendering,
+  adds a quiet received-at label per card (time today, day+time this week,
+  date older).
+- `manifest.json`: adds the `bar-widget` kind and entry point.
+
+`docs/upstream-diff.patch` is the full diff against
+`/usr/share/omarchy/shell/plugins/notifications/` at build time.
+
+## Install
+
+```bash
+git clone <this repo> ~/dev/omarchy-notification-center
+ln -s ~/dev/omarchy-notification-center ~/.config/omarchy/plugins/apurva.notifications
+```
+
+Then add the plugin to `~/.config/omarchy/shell.json`:
+`{"id": "apurva.notifications"}` in both `plugins[]` and `bar.layout.right`,
+and `"omarchy.notifications"` in `disabledPlugins[]`. On the original machine
+`omarchy plugin clone omarchy.notifications` wrote those entries; on a fresh
+machine add them by hand (or run the clone command first and replace the
+directory it creates with the symlink). Finish with `omarchy restart shell`.
+
+## Uninstall
+
+```bash
+rm ~/.config/omarchy/plugins/apurva.notifications
+omarchy restart shell
+```
+
+Then remove the three `shell.json` additions listed above (or run
+`omarchy plugin disable apurva.notifications`, which restores the clone
+source). The stock daemon takes over again, including its 10-entry trim, so
+history beyond 10 entries disappears at the next archive.
+
+## Development notes
+
+Both of these cost a debugging round; don't repeat them:
+
+- The shell hot-reloads plugin files on save, but a running `keepLoaded`
+  service instance is not re-created. Edits to `Service.qml` (including new
+  IPC methods) silently don't apply until `omarchy restart shell`. The
+  restart is cheap: live toasts and history survive via the popup persistence
+  files.
+- Adding a brand-new file to a plugin directory makes the widget fail to load
+  with Qt's "File name case mismatch" error. The file name is fine; the QML
+  type loader cached the directory listing from before the file existed.
+  `omarchy restart shell` fixes it.
+
+When Omarchy updates change the stock notifications plugin, this clone keeps
+running the old code. To rebase: diff the new stock plugin against
+`docs/upstream-diff.patch`'s base, re-apply the change list above, and
+regenerate the patch:
+
+```bash
+diff -ru --exclude=.git --exclude=docs \
+  /usr/share/omarchy/shell/plugins/notifications . > docs/upstream-diff.patch
+```

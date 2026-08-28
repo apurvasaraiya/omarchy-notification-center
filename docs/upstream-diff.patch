@@ -1,0 +1,206 @@
+diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/notifications/manifest.json /home/apurva/dev/omarchy-notification-center/manifest.json
+--- /usr/share/omarchy/shell/plugins/notifications/manifest.json	2026-08-27 16:51:30.000000000 +0530
++++ /home/apurva/dev/omarchy-notification-center/manifest.json	2026-08-27 22:04:34.761034238 +0530
+@@ -1,15 +1,26 @@
+ {
+   "schemaVersion": 1,
+-  "id": "omarchy.notifications",
+-  "name": "Notifications",
+-  "version": "1.0.0",
++  "id": "apurva.notifications",
++  "name": "My Notifications",
++  "version": "1.1.0",
+   "author": "Omarchy",
+-  "description": "Notification daemon, popups, DND, and history",
++  "description": "Notification daemon, popups, DND, history, and notification center",
+   "kinds": [
+-    "service"
++    "service",
++    "bar-widget"
+   ],
+   "keepLoaded": true,
+   "entryPoints": {
+-    "service": "Service.qml"
++    "service": "Service.qml",
++    "barWidget": "NotificationCenter.qml"
++  },
++  "barWidget": {
++    "displayName": "Notification center",
++    "description": "Bell with a panel of notification history: per-entry delete and clear-all",
++    "category": "Notifications",
++    "allowMultiple": false
++  },
++  "omarchy": {
++    "clonedFrom": "omarchy.notifications"
+   }
+ }
+Only in /home/apurva/dev/omarchy-notification-center: NotificationCenter.qml
+diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/notifications/Service.qml /home/apurva/dev/omarchy-notification-center/Service.qml
+--- /usr/share/omarchy/shell/plugins/notifications/Service.qml	2026-08-27 16:51:30.000000000 +0530
++++ /home/apurva/dev/omarchy-notification-center/Service.qml	2026-08-27 22:06:03.864426219 +0530
+@@ -91,9 +91,16 @@
+   property alias popupModel: popupModel
+   ListModel { id: popupModel }
+ 
+-  // How many notifications the history directory keeps, and therefore how
+-  // many `showHistory` can replay.
+-  readonly property int historyLimit: 10
++  // How many notifications the history directory keeps. Raised from the
++  // stock 10 so the notification center preserves history until it is
++  // cleared by hand; the cap only exists so the state dir can't grow
++  // without bound.
++  readonly property int historyLimit: 200
++
++  // How many history entries the `showHistory` toast replay puts on screen.
++  // Kept at the stock 10 — replaying historyLimit toasts would flood the
++  // screen; the notification center is the place to read the full history.
++  readonly property int replayLimit: 10
+ 
+   readonly property int lowPopupDuration: 5000
+   readonly property int normalPopupDuration: 8000
+@@ -450,8 +457,13 @@
+     runNextPopupFileJob()
+   }
+ 
++  function enqueueHistoryModelRead() {
++    popupFileQueue = popupFileQueue.concat([{ modelRead: true }])
++    runNextPopupFileJob()
++  }
++
+   function runNextPopupFileJob() {
+-    if (readHistoryProc.running || popupFileProc.running) return
++    if (readHistoryProc.running || historyModelProc.running || popupFileProc.running) return
+     if (popupFileQueue.length === 0) return
+ 
+     var job = popupFileQueue[0]
+@@ -462,6 +474,11 @@
+       return
+     }
+ 
++    if (job.modelRead) {
++      startHistoryModelRead()
++      return
++    }
++
+     popupFileProc.command = job.command
+     service.runningPopupFileJobDone = job.done || null
+     popupFileProc.running = true
+@@ -550,6 +567,7 @@
+       NotificationLogic.popupFileName(row),
+       popupStateDir,
+       imagesDir])
++    historyMutated()
+   }
+ 
+   // Record a notification that never made it to the screen (DND silenced it),
+@@ -583,6 +601,7 @@
+     for (var i = 0; i < persistable.copies.length; i++)
+       command.push(persistable.copies[i].from, persistable.copies[i].to)
+     enqueuePopupFileJob(command, done)
++    historyMutated()
+   }
+ 
+   function clearHistory() {
+@@ -592,6 +611,76 @@
+       "  stale=\"${f##*/}\"\n" +
+       "  rm -f \"$f\" \"$2/${stale%.json}\"-*\n" +
+       "done", "--", historyDir, imagesDir])
++    // All panels share this model, so clearing it here empties every open
++    // notification center at once; the rm above catches up on disk.
++    historyModel.clear()
++  }
++
++  // ---------------------------------------------------- notification center
++  //
++  // The notification center panel (NotificationCenter.qml, the bar-widget
++  // entry point of this plugin) renders history from this model rather than
++  // replaying toasts. The model is owned here, beside the file queue, so
++  // every monitor's panel shows the same rows and every read is ordered
++  // after the mutation that made it necessary.
++
++  property alias historyModel: historyModel
++  ListModel { id: historyModel }
++
++  // Fired when a file job that ADDS to historyDir has been queued (a toast
++  // archived, a DND-silenced write). Removals mutate historyModel directly,
++  // so they need no re-read. Panels listen while open and refresh; the read
++  // joins the queue behind the mutation, so it always sees the result.
++  signal historyMutated()
++
++  // Set from the moment a model read is queued until it starts, so bursts
++  // of historyMutated collapse into one directory read.
++  property bool historyModelReadQueued: false
++
++  function refreshHistoryModel() {
++    if (historyModelProc.running || historyModelReadQueued) return
++    historyModelReadQueued = true
++    enqueueHistoryModelRead()
++  }
++
++  function startHistoryModelRead() {
++    service.historyModelReadQueued = false
++    historyModelProc.command = ["bash", "-c",
++      "awk 1 \"$1\"/*.json 2>/dev/null || true", "--", historyDir]
++    historyModelProc.running = true
++  }
++
++  function fillHistoryModel(raw) {
++    var rows = NotificationLogic.historyRows(
++      raw, [], NotificationUrgency.Normal, service.historyLimit)
++    historyModel.clear()
++    for (var i = 0; i < rows.length; i++) historyModel.append(rows[i])
++  }
++
++  // Remove a single entry from history: its model row, its JSON file, and
++  // its image copies. Keyed by timestamp + originalId — the same identity
++  // the file name carries — so it can't touch a neighboring entry.
++  function deleteHistoryEntry(timestamp, originalId) {
++    var stem = String(timestamp || 0) + "-" + String(originalId || 0)
++    if (!/^[0-9]+-[0-9]+$/.test(stem)) return
++    for (var i = historyModel.count - 1; i >= 0; i--) {
++      var row = historyModel.get(i)
++      if (row && row.timestamp === timestamp && row.originalId === originalId)
++        historyModel.remove(i)
++    }
++    enqueuePopupFileJob(["bash", "-c",
++      "rm -f \"$1/$3.json\" \"$2/$3\"-*", "--", historyDir, imagesDir, stem])
++  }
++
++  Process {
++    id: historyModelProc
++    running: false
++    // Let the file queue go again whatever the read did, like readHistoryProc.
++    onExited: service.runNextPopupFileJob()
++    stdout: StdioCollector {
++      waitForEnd: true
++      onStreamFinished: service.fillHistoryModel(text)
++    }
+   }
+ 
+   // A restart can kill a queued job between its cp and its JSON write,
+@@ -676,7 +765,7 @@
+ 
+   function replayHistory(raw) {
+     var rows = NotificationLogic.historyRows(
+-      raw, service.replayCarryOver, NotificationUrgency.Normal, service.historyLimit)
++      raw, service.replayCarryOver, NotificationUrgency.Normal, service.replayLimit)
+     service.replayCarryOver = []
+ 
+     // Replaying nothing at all looks like a dead keybinding, so say so.
+@@ -888,6 +977,16 @@
+       return "ok"
+     }
+ 
++    // Remove one history entry by its file stem (timestamp-id, the file
++    // name without .json). Same path the notification center's per-card ✕
++    // takes; exposed here so scripts can drop a single entry too.
++    function removeHistory(stem: string): string {
++      var parts = String(stem || "").split("-")
++      if (parts.length !== 2) return "bad-stem"
++      service.deleteHistoryEntry(Number(parts[0]), Number(parts[1]))
++      return "ok"
++    }
++
+     function dismissAll(): string {
+       service.clearPopups()
+       return "ok"
