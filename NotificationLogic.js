@@ -96,6 +96,19 @@ function shouldRenderCompactGlyph(glyph, iconSource, singleLineToast) {
   return String(glyph || "").length > 0 && String(iconSource || "").length === 0 && !!singleLineToast
 }
 
+// Ceilings on every sender-controlled string, applied at snapshot time so
+// they hold everywhere downstream: the model rows, the persisted JSON files,
+// and the popup cards all inherit them. The sums are sized so a serialized
+// entry stays comfortably under the 32 KiB per-file read cap the bash jobs
+// enforce (see readJsonDirScript in Service.qml) even with worst-case JSON
+// escaping — an entry that fits when written always loads back.
+var TEXT_CAPS = { app: 128, appIcon: 1024, summary: 500, body: 6000, image: 1024, execArgv: 2048 }
+
+function clampText(value, max) {
+  var s = String(value || "")
+  return s.length > max ? s.slice(0, max) : s
+}
+
 function snapshotOf(notification, timestamp) {
   var n = notification || {}
   var id = n.id || 0
@@ -104,13 +117,13 @@ function snapshotOf(notification, timestamp) {
   return {
     id: id,
     originalId: id,
-    app: n.appName || "",
-    appIcon: n.appIcon || "",
-    summary: String(n.summary || ""),
-    body: n.body || "",
-    image: n.image || "",
+    app: clampText(n.appName, TEXT_CAPS.app),
+    appIcon: clampText(n.appIcon, TEXT_CAPS.appIcon),
+    summary: clampText(n.summary, TEXT_CAPS.summary),
+    body: clampText(n.body, TEXT_CAPS.body),
+    image: clampText(n.image, TEXT_CAPS.image),
     glyph: glyphFromHints(n.hints),
-    execArgv: execArgvFromHints(n.hints),
+    execArgv: clampText(execArgvFromHints(n.hints), TEXT_CAPS.execArgv),
     urgency: n.urgency,
     expireTimeout: expireTimeout,
     timestamp: timestamp === undefined ? Date.now() : timestamp

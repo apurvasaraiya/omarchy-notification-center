@@ -1,7 +1,9 @@
-Only in /home/apurva/dev/omarchy-notification-center: LICENSE
-diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/notifications/manifest.json /home/apurva/dev/omarchy-notification-center/manifest.json
+Only in .: AGENTS.md
+Only in .: CLAUDE.md
+Only in .: LICENSE
+diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/notifications/manifest.json ./manifest.json
 --- /usr/share/omarchy/shell/plugins/notifications/manifest.json	2026-08-27 23:17:33.000000000 +0530
-+++ /home/apurva/dev/omarchy-notification-center/manifest.json	2026-08-28 13:26:55.359015754 +0530
++++ ./manifest.json	2026-08-28 15:52:25.852086748 +0530
 @@ -1,15 +1,26 @@
  {
    "schemaVersion": 1,
@@ -12,7 +14,7 @@ diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/noti
 -  "description": "Notification daemon, popups, DND, and history",
 +  "id": "apurva.notifications",
 +  "name": "My Notifications",
-+  "version": "1.2.0",
++  "version": "1.3.0",
 +  "author": "Apurva Saraiya",
 +  "description": "Notification daemon, popups, DND, history, and notification center",
    "kinds": [
@@ -36,11 +38,55 @@ diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/noti
 +    "clonedFrom": "omarchy.notifications"
    }
  }
-Only in /home/apurva/dev/omarchy-notification-center: NotificationCenter.qml
-Only in /home/apurva/dev/omarchy-notification-center: README.md
-diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/notifications/Service.qml /home/apurva/dev/omarchy-notification-center/Service.qml
+Only in .: NotificationCenter.qml
+diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/notifications/NotificationLogic.js ./NotificationLogic.js
+--- /usr/share/omarchy/shell/plugins/notifications/NotificationLogic.js	2026-08-27 23:17:33.000000000 +0530
++++ ./NotificationLogic.js	2026-08-28 15:49:18.574177113 +0530
+@@ -96,6 +96,19 @@
+   return String(glyph || "").length > 0 && String(iconSource || "").length === 0 && !!singleLineToast
+ }
+ 
++// Ceilings on every sender-controlled string, applied at snapshot time so
++// they hold everywhere downstream: the model rows, the persisted JSON files,
++// and the popup cards all inherit them. The sums are sized so a serialized
++// entry stays comfortably under the 32 KiB per-file read cap the bash jobs
++// enforce (see readJsonDirScript in Service.qml) even with worst-case JSON
++// escaping — an entry that fits when written always loads back.
++var TEXT_CAPS = { app: 128, appIcon: 1024, summary: 500, body: 6000, image: 1024, execArgv: 2048 }
++
++function clampText(value, max) {
++  var s = String(value || "")
++  return s.length > max ? s.slice(0, max) : s
++}
++
+ function snapshotOf(notification, timestamp) {
+   var n = notification || {}
+   var id = n.id || 0
+@@ -104,13 +117,13 @@
+   return {
+     id: id,
+     originalId: id,
+-    app: n.appName || "",
+-    appIcon: n.appIcon || "",
+-    summary: String(n.summary || ""),
+-    body: n.body || "",
+-    image: n.image || "",
++    app: clampText(n.appName, TEXT_CAPS.app),
++    appIcon: clampText(n.appIcon, TEXT_CAPS.appIcon),
++    summary: clampText(n.summary, TEXT_CAPS.summary),
++    body: clampText(n.body, TEXT_CAPS.body),
++    image: clampText(n.image, TEXT_CAPS.image),
+     glyph: glyphFromHints(n.hints),
+-    execArgv: execArgvFromHints(n.hints),
++    execArgv: clampText(execArgvFromHints(n.hints), TEXT_CAPS.execArgv),
+     urgency: n.urgency,
+     expireTimeout: expireTimeout,
+     timestamp: timestamp === undefined ? Date.now() : timestamp
+Only in .: preview.png
+Only in .: README.md
+diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/notifications/Service.qml ./Service.qml
 --- /usr/share/omarchy/shell/plugins/notifications/Service.qml	2026-08-27 23:17:33.000000000 +0530
-+++ /home/apurva/dev/omarchy-notification-center/Service.qml	2026-08-28 10:55:37.086112398 +0530
++++ ./Service.qml	2026-08-28 15:51:20.178417191 +0530
 @@ -16,6 +16,7 @@
  
    // Injected by omarchy-shell (the first-party service loader).
@@ -142,7 +188,7 @@ diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/noti
  
    readonly property int lowPopupDuration: 5000
    readonly property int normalPopupDuration: 8000
-@@ -390,24 +464,74 @@
+@@ -390,28 +464,85 @@
      }
      // Chat apps (Slack, Discord, Vesktop, etc.) rarely register a "default"
      // libnotify action — they just expect clicking the notification to
@@ -202,7 +248,7 @@ diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/noti
 +      }
 +    }
 +  }
-+
+ 
 +  // Resolve the sender to a desktop entry and launch it. Notifications carry
 +  // a human brand name ("Discord") in app_name while appIcon often holds the
 +  // desktop id — try both. Launching through uwsm-app + gtk-launch mirrors
@@ -223,10 +269,22 @@ diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/noti
 +    Util.execDetached("uwsm-app -- gtk-launch " + Util.shellQuote(entry.id + ".desktop"))
 +    return true
 +  }
- 
++
++  // Creates the state tree and pins this plugin's own directories to 0700 —
++  // notification content is private. The shared omarchy state dir ($1) is
++  // left as-is; guard_dir only ever verifies it. chmod skips anything that
++  // is a symlink instead of a real directory.
    Process {
      id: ensureDirsProc
-@@ -450,8 +574,13 @@
+-    command: ["mkdir", "-p", service.stateDir, service.popupStateDir, service.historyDir, service.imagesDir]
++    command: ["bash", "-c",
++      "mkdir -p \"$1\" \"$2\" \"$3\" \"$4\" || exit 0\n" +
++      "for d in \"$2\" \"$3\" \"$4\"; do [[ -L $d ]] || chmod 700 -- \"$d\"; done", "--",
++      service.stateDir, service.popupStateDir, service.historyDir, service.imagesDir]
+     running: false
+   }
+ 
+@@ -450,8 +581,13 @@
      runNextPopupFileJob()
    }
  
@@ -241,7 +299,7 @@ diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/noti
      if (popupFileQueue.length === 0) return
  
      var job = popupFileQueue[0]
-@@ -462,6 +591,11 @@
+@@ -462,6 +598,11 @@
        return
      }
  
@@ -253,7 +311,89 @@ diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/noti
      popupFileProc.command = job.command
      service.runningPopupFileJobDone = job.done || null
      popupFileProc.running = true
-@@ -550,6 +684,7 @@
+@@ -484,17 +625,56 @@
+     }
+   }
+ 
+-  // Consumes the remaining args as from/to pairs. Bounded read into a temp
+-  // file, validated, then renamed into place: the source path is
+-  // sender-controlled and may grow, block, or become a FIFO mid-copy, and
+-  // must neither hang the serialized queue nor fill the state dir.
++  // Refuse to touch a state directory that is not a real, user-owned
++  // directory free of group/other write bits. find -P answers with a single
++  // lstat: no symlink is followed, and there is no separate check-then-use
++  // pair to race. Callers run `guard_dir "$dir" || exit 0` before any file
++  // work. (ensureDirsProc additionally keeps this plugin's own dirs at 0700;
++  // the shared omarchy state dir is only verified, never re-moded.)
++  readonly property string guardDirScript:
++    "guard_dir() { [[ -n $(find -P \"$1\" -maxdepth 0 -type d -uid \"$(id -u)\" ! -perm /022 2>/dev/null) ]]; }\n"
++
++  // Consumes the remaining args as from/to pairs. The source path is
++  // sender-controlled and may grow, block, or become a FIFO mid-copy, so the
++  // copy is one bounded dd: a non-blocking open (a FIFO reads as an
++  // immediate error, not a parked queue), a block count just over the 5 MiB
++  // budget so oversized sources are detected and rejected, and a hard
++  // timeout as the backstop. The source may legitimately be a symlink (icon
++  // themes are full of them), so O_NOFOLLOW is NOT applied to it — only to
++  // the destination temp, which is created O_CREAT|O_EXCL|O_NOFOLLOW under
++  // an unpredictable name in the images dir, fsync'd, size-checked, and then
++  // renamed into place. rename() replaces a planted entry without ever
++  // following it.
+   readonly property string copyImagesScript:
+     "while (( $# >= 2 )); do\n" +
+-    "  if [[ -f $1 ]] && timeout 5 head -c 5242881 -- \"$1\" > \"$2.tmp\" 2>/dev/null &&\n" +
+-    "     (( $(stat -c%s -- \"$2.tmp\") <= 5242880 )); then mv -f -- \"$2.tmp\" \"$2\"; else rm -f -- \"$2.tmp\"; fi\n" +
++    "  tmp=\"${2%/*}/copy.$$.$RANDOM$RANDOM.tmp\"\n" +
++    "  if [[ -f $1 ]] && timeout 5 dd if=\"$1\" of=\"$tmp\" bs=65536 count=81 iflag=nonblock oflag=nofollow conv=excl,fsync status=none 2>/dev/null &&\n" +
++    "     (( $(stat -c%s -- \"$tmp\") <= 5242880 )); then mv -f -- \"$tmp\" \"$2\"; else rm -f -- \"$tmp\"; fi\n" +
+     "  shift 2\n" +
+     "done\n"
+ 
++  // Read every entry file in a state directory ($1) with hard ceilings:
++  // at most 1100 files (history itself is clamped to 1000 by the widget)
++  // and 32 KiB per file — snapshot-time text caps keep honest entries far
++  // below that, so an over-limit file is hostile, gets truncated, fails to
++  // parse, and drops. The aggregate reaching the StdioCollector is bounded
++  // by the product. Every open is O_NOFOLLOW|O_NONBLOCK via dd: a planted
++  // symlink is refused at open and a planted FIFO reads as an immediate
++  // error instead of parking the long-lived shell. The printf after each
++  // file keeps a torn file missing its newline from gluing onto the next
++  // one (what `awk 1` did before).
++  readonly property string readJsonDirScript:
++    guardDirScript +
++    "guard_dir \"$1\" || exit 0\n" +
++    "n=0\n" +
++    "for f in \"$1\"/*.json; do\n" +
++    "  [[ -e $f ]] || continue\n" +
++    "  (( ++n > 1100 )) && exit 0\n" +
++    "  dd if=\"$f\" bs=32768 count=1 iflag=nofollow,nonblock status=none 2>/dev/null\n" +
++    "  printf '\\n'\n" +
++    "done\n" +
++    "exit 0"
++
+   function persistPopupFile(snapshot) {
+     // The JSON travels as an argument, not through shell interpolation, so
+     // summaries/bodies with quotes or backticks can't break the command. The
+@@ -503,10 +683,17 @@
+     var persistable = NotificationLogic.persistablePopup(snapshot, imagesDir)
+     var command = ["bash", "-c",
+       "mkdir -p \"$1\" \"$2\" || exit 0\n" +
++      guardDirScript +
++      "guard_dir \"$1\" && guard_dir \"$2\" || exit 0\n" +
+       "dir=\"$1\" json=\"$3\" name=\"$4\"\n" +
+       "shift 4\n" +
+       copyImagesScript +
+-      "printf '%s\\n' \"$json\" > \"$dir/$name\"", "--",
++      // Exclusive unpredictable temp, fsync, atomic rename — a planted
++      // symlink or FIFO at the JSON's predictable name is never opened.
++      "tmp=\"$dir/json.$$.$RANDOM$RANDOM.tmp\"\n" +
++      "if printf '%s\\n' \"$json\" | dd of=\"$tmp\" bs=65536 oflag=nofollow conv=excl,fsync status=none 2>/dev/null; then\n" +
++      "  mv -f -- \"$tmp\" \"$dir/$name\"\n" +
++      "else rm -f -- \"$tmp\"; fi", "--",
+       popupStateDir,
+       imagesDir,
+       NotificationLogic.serializePopup(persistable.entry, NotificationUrgency.Normal),
+@@ -550,6 +737,7 @@
        NotificationLogic.popupFileName(row),
        popupStateDir,
        imagesDir])
@@ -261,7 +401,24 @@ diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/noti
    }
  
    // Record a notification that never made it to the screen (DND silenced it),
-@@ -583,6 +718,7 @@
+@@ -570,10 +758,15 @@
+     var persistable = NotificationLogic.persistablePopup(entry, imagesDir)
+     var command = ["bash", "-c",
+       "mkdir -p \"$1\" \"$5\" || exit 0\n" +
++      guardDirScript +
++      "guard_dir \"$1\" && guard_dir \"$5\" || exit 0\n" +
+       "hist=\"$1\" limit=\"$2\" name=\"$3\" json=\"$4\" imgs=\"$5\"\n" +
+       "shift 5\n" +
+       copyImagesScript +
+-      "printf '%s\\n' \"$json\" > \"$hist/$name\" || exit 0\n" +
++      // Same exclusive-temp/rename discipline as persistPopupFile.
++      "tmp=\"$hist/json.$$.$RANDOM$RANDOM.tmp\"\n" +
++      "printf '%s\\n' \"$json\" | dd of=\"$tmp\" bs=65536 oflag=nofollow conv=excl,fsync status=none 2>/dev/null || { rm -f -- \"$tmp\"; exit 0; }\n" +
++      "mv -f -- \"$tmp\" \"$hist/$name\" || exit 0\n" +
+       trimHistoryScript, "--",
+       historyDir,
+       String(historyLimit),
+@@ -583,6 +776,7 @@
      for (var i = 0; i < persistable.copies.length; i++)
        command.push(persistable.copies[i].from, persistable.copies[i].to)
      enqueuePopupFileJob(command, done)
@@ -269,7 +426,7 @@ diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/noti
    }
  
    function clearHistory() {
-@@ -592,6 +728,76 @@
+@@ -592,20 +786,93 @@
        "  stale=\"${f##*/}\"\n" +
        "  rm -f \"$f\" \"$2/${stale%.json}\"-*\n" +
        "done", "--", historyDir, imagesDir])
@@ -307,8 +464,7 @@ diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/noti
 +
 +  function startHistoryModelRead() {
 +    service.historyModelReadQueued = false
-+    historyModelProc.command = ["bash", "-c",
-+      "awk 1 \"$1\"/*.json 2>/dev/null || true", "--", historyDir]
++    historyModelProc.command = ["bash", "-c", readJsonDirScript, "--", historyDir]
 +    historyModelProc.running = true
 +  }
 +
@@ -346,7 +502,38 @@ diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/noti
    }
  
    // A restart can kill a queued job between its cp and its JSON write,
-@@ -676,7 +882,7 @@
+-  // leaving copies no JSON-derived cleanup can name. Swept at startup,
+-  // through the queue so in-flight copies aren't mistaken for orphans.
++  // leaving copies no JSON-derived cleanup can name — and now also between
++  // an exclusive temp's create and its rename. Swept at startup, through
++  // the queue so in-flight files aren't mistaken for orphans. Temp names
++  // are prefix-scoped so the sweep can't touch anything else in the shared
++  // state dir.
+   function sweepOrphanImages() {
+     enqueuePopupFileJob(["bash", "-c",
++      "rm -f -- \"$1\"/json.*.tmp \"$2\"/json.*.tmp \"$4\"/settings.*.tmp\n" +
+       "for img in \"$3\"/*; do\n" +
+       "  [[ -e $img ]] || continue\n" +
+       "  [[ $img == *.tmp ]] && { rm -f -- \"$img\"; continue; }\n" +
+       "  stem=\"${img##*/}\"\n" +
+       "  stem=\"${stem%-*}\"\n" +
+       "  [[ -e $1/$stem.json || -e $2/$stem.json ]] || rm -f \"$img\"\n" +
+-      "done", "--", popupStateDir, historyDir, imagesDir])
++      "done", "--", popupStateDir, historyDir, imagesDir, stateDir])
+   }
+ 
+   Process {
+@@ -642,8 +909,7 @@
+ 
+   function startHistoryRead() {
+     service.historyReadQueued = false
+-    readHistoryProc.command = ["bash", "-c",
+-      "awk 1 \"$1\"/*.json 2>/dev/null || true", "--", historyDir]
++    readHistoryProc.command = ["bash", "-c", readJsonDirScript, "--", historyDir]
+     readHistoryProc.running = true
+   }
+ 
+@@ -676,7 +942,7 @@
  
    function replayHistory(raw) {
      var rows = NotificationLogic.historyRows(
@@ -355,7 +542,101 @@ diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/noti
      service.replayCarryOver = []
  
      // Replaying nothing at all looks like a dead keybinding, so say so.
-@@ -888,6 +1094,16 @@
+@@ -778,18 +1044,26 @@
+ 
+   // ---------------------------------------------------- settings persistence
+ 
+-  FileView {
+-    id: settingsFile
+-    path: service.settingsPath
+-    watchChanges: false
+-    atomicWrites: true
+-    printErrors: false
+-    onLoaded: service.loadSettings(text())
+-    // First-run: the file doesn't exist yet. Without this branch,
+-    // `settingsLoaded` stays false forever and `scheduleSettingsSave` becomes
+-    // a no-op — so the file is never created and the DND preference vanishes
+-    // on shell restart.
+-    onLoadFailed: service.loadSettings("")
++  // Settings go through the same hardened I/O as every other state file —
++  // FileView would open the predictable path directly, following a planted
++  // symlink or parking its read on a planted FIFO. A missing file (first
++  // run) reads as empty output, which loadSettings handles.
++  Process {
++    id: settingsReadProc
++    running: false
++    stdout: StdioCollector {
++      waitForEnd: true
++      onStreamFinished: service.loadSettings(text)
++    }
++  }
++
++  function startSettingsRead() {
++    settingsReadProc.command = ["bash", "-c",
++      guardDirScript +
++      "guard_dir \"$1\" || exit 0\n" +
++      "dd if=\"$2\" bs=65536 count=1 iflag=nofollow,nonblock status=none 2>/dev/null\n" +
++      "exit 0", "--", stateDir, settingsPath]
++    settingsReadProc.running = true
+   }
+ 
+   Timer {
+@@ -807,9 +1081,8 @@
+   property bool settingsLoaded: false
+ 
+   function loadSettings(raw) {
+-    // FileView can fire onLoaded more than once during startup — the implicit
+-    // preload when `path` resolves, plus the explicit `settingsFile.reload()`
+-    // in Component.onCompleted can both end up calling here.
++    // Guard against ever being called twice — hydration must not run again
++    // once a later save could be in flight.
+     if (service.settingsLoaded) return
+ 
+     var parsed = NotificationLogic.parseSettings(raw)
+@@ -829,22 +1102,32 @@
+   }
+ 
+   function flushSettings() {
+-    settingsFile.setText(JSON.stringify({ version: 3, dnd: persisted.doNotDisturb }, null, 2) + "\n")
++    // Through the serialized queue with the exclusive-temp/rename discipline:
++    // the settings file's predictable name is only ever the target of a
++    // rename, never of an open. The temp lands in the shared omarchy state
++    // dir, so it carries a recognizable prefix for the startup sweep.
++    enqueuePopupFileJob(["bash", "-c",
++      guardDirScript +
++      "guard_dir \"$1\" || exit 0\n" +
++      "tmp=\"$1/settings.$$.$RANDOM$RANDOM.tmp\"\n" +
++      "if printf '%s\\n' \"$3\" | dd of=\"$tmp\" bs=65536 oflag=nofollow conv=excl,fsync status=none 2>/dev/null; then\n" +
++      "  mv -f -- \"$tmp\" \"$2\"\n" +
++      "else rm -f -- \"$tmp\"; fi", "--",
++      stateDir, settingsPath,
++      JSON.stringify({ version: 3, dnd: persisted.doNotDisturb }, null, 2)])
+   }
+ 
+   Component.onCompleted: {
+     ensureDirsProc.running = true
+-    // Once mkdir has had a tick, load the existing settings file. FileView
+-    // surfaces an empty string when the file doesn't exist; loadSettings
+-    // handles that path.
++    // Once mkdir has had a tick, load the existing settings file. The
++    // bounded read surfaces an empty string when the file doesn't exist;
++    // loadSettings handles that path.
+     Qt.callLater(function() {
+-      settingsFile.reload()
++      startSettingsRead()
+       // Re-show popups that were on screen when the previous shell died.
+-      // The glob-through-bash tolerates a missing/empty dir (first run).
+-      // awk 1 (not cat) so a torn file missing its trailing newline can't
+-      // glue itself onto the next file and take a valid popup down with it.
+-      restorePopupsProc.command = ["bash", "-c",
+-        "awk 1 \"$1\"/*.json 2>/dev/null || true", "--", service.popupStateDir]
++      // The bounded reader tolerates a missing/empty dir (first run) and
++      // keeps torn, planted, or oversized files from reaching the parser.
++      restorePopupsProc.command = ["bash", "-c", service.readJsonDirScript, "--", service.popupStateDir]
+       restorePopupsProc.running = true
+       // Safe beside the restore read: it only re-persists entries whose
+       // JSON exists, exactly the images the sweep keeps.
+@@ -888,6 +1171,16 @@
        return "ok"
      }
  

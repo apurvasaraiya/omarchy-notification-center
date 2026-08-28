@@ -533,9 +533,16 @@ Item {
     return true
   }
 
+  // Creates the state tree and pins this plugin's own directories to 0700 —
+  // notification content is private. The shared omarchy state dir ($1) is
+  // left as-is; guard_dir only ever verifies it. chmod skips anything that
+  // is a symlink instead of a real directory.
   Process {
     id: ensureDirsProc
-    command: ["mkdir", "-p", service.stateDir, service.popupStateDir, service.historyDir, service.imagesDir]
+    command: ["bash", "-c",
+      "mkdir -p \"$1\" \"$2\" \"$3\" \"$4\" || exit 0\n" +
+      "for d in \"$2\" \"$3\" \"$4\"; do [[ -L $d ]] || chmod 700 -- \"$d\"; done", "--",
+      service.stateDir, service.popupStateDir, service.historyDir, service.imagesDir]
     running: false
   }
 
@@ -618,16 +625,55 @@ Item {
     }
   }
 
-  // Consumes the remaining args as from/to pairs. Bounded read into a temp
-  // file, validated, then renamed into place: the source path is
-  // sender-controlled and may grow, block, or become a FIFO mid-copy, and
-  // must neither hang the serialized queue nor fill the state dir.
+  // Refuse to touch a state directory that is not a real, user-owned
+  // directory free of group/other write bits. find -P answers with a single
+  // lstat: no symlink is followed, and there is no separate check-then-use
+  // pair to race. Callers run `guard_dir "$dir" || exit 0` before any file
+  // work. (ensureDirsProc additionally keeps this plugin's own dirs at 0700;
+  // the shared omarchy state dir is only verified, never re-moded.)
+  readonly property string guardDirScript:
+    "guard_dir() { [[ -n $(find -P \"$1\" -maxdepth 0 -type d -uid \"$(id -u)\" ! -perm /022 2>/dev/null) ]]; }\n"
+
+  // Consumes the remaining args as from/to pairs. The source path is
+  // sender-controlled and may grow, block, or become a FIFO mid-copy, so the
+  // copy is one bounded dd: a non-blocking open (a FIFO reads as an
+  // immediate error, not a parked queue), a block count just over the 5 MiB
+  // budget so oversized sources are detected and rejected, and a hard
+  // timeout as the backstop. The source may legitimately be a symlink (icon
+  // themes are full of them), so O_NOFOLLOW is NOT applied to it — only to
+  // the destination temp, which is created O_CREAT|O_EXCL|O_NOFOLLOW under
+  // an unpredictable name in the images dir, fsync'd, size-checked, and then
+  // renamed into place. rename() replaces a planted entry without ever
+  // following it.
   readonly property string copyImagesScript:
     "while (( $# >= 2 )); do\n" +
-    "  if [[ -f $1 ]] && timeout 5 head -c 5242881 -- \"$1\" > \"$2.tmp\" 2>/dev/null &&\n" +
-    "     (( $(stat -c%s -- \"$2.tmp\") <= 5242880 )); then mv -f -- \"$2.tmp\" \"$2\"; else rm -f -- \"$2.tmp\"; fi\n" +
+    "  tmp=\"${2%/*}/copy.$$.$RANDOM$RANDOM.tmp\"\n" +
+    "  if [[ -f $1 ]] && timeout 5 dd if=\"$1\" of=\"$tmp\" bs=65536 count=81 iflag=nonblock oflag=nofollow conv=excl,fsync status=none 2>/dev/null &&\n" +
+    "     (( $(stat -c%s -- \"$tmp\") <= 5242880 )); then mv -f -- \"$tmp\" \"$2\"; else rm -f -- \"$tmp\"; fi\n" +
     "  shift 2\n" +
     "done\n"
+
+  // Read every entry file in a state directory ($1) with hard ceilings:
+  // at most 1100 files (history itself is clamped to 1000 by the widget)
+  // and 32 KiB per file — snapshot-time text caps keep honest entries far
+  // below that, so an over-limit file is hostile, gets truncated, fails to
+  // parse, and drops. The aggregate reaching the StdioCollector is bounded
+  // by the product. Every open is O_NOFOLLOW|O_NONBLOCK via dd: a planted
+  // symlink is refused at open and a planted FIFO reads as an immediate
+  // error instead of parking the long-lived shell. The printf after each
+  // file keeps a torn file missing its newline from gluing onto the next
+  // one (what `awk 1` did before).
+  readonly property string readJsonDirScript:
+    guardDirScript +
+    "guard_dir \"$1\" || exit 0\n" +
+    "n=0\n" +
+    "for f in \"$1\"/*.json; do\n" +
+    "  [[ -e $f ]] || continue\n" +
+    "  (( ++n > 1100 )) && exit 0\n" +
+    "  dd if=\"$f\" bs=32768 count=1 iflag=nofollow,nonblock status=none 2>/dev/null\n" +
+    "  printf '\\n'\n" +
+    "done\n" +
+    "exit 0"
 
   function persistPopupFile(snapshot) {
     // The JSON travels as an argument, not through shell interpolation, so
@@ -637,10 +683,17 @@ Item {
     var persistable = NotificationLogic.persistablePopup(snapshot, imagesDir)
     var command = ["bash", "-c",
       "mkdir -p \"$1\" \"$2\" || exit 0\n" +
+      guardDirScript +
+      "guard_dir \"$1\" && guard_dir \"$2\" || exit 0\n" +
       "dir=\"$1\" json=\"$3\" name=\"$4\"\n" +
       "shift 4\n" +
       copyImagesScript +
-      "printf '%s\\n' \"$json\" > \"$dir/$name\"", "--",
+      // Exclusive unpredictable temp, fsync, atomic rename — a planted
+      // symlink or FIFO at the JSON's predictable name is never opened.
+      "tmp=\"$dir/json.$$.$RANDOM$RANDOM.tmp\"\n" +
+      "if printf '%s\\n' \"$json\" | dd of=\"$tmp\" bs=65536 oflag=nofollow conv=excl,fsync status=none 2>/dev/null; then\n" +
+      "  mv -f -- \"$tmp\" \"$dir/$name\"\n" +
+      "else rm -f -- \"$tmp\"; fi", "--",
       popupStateDir,
       imagesDir,
       NotificationLogic.serializePopup(persistable.entry, NotificationUrgency.Normal),
@@ -705,10 +758,15 @@ Item {
     var persistable = NotificationLogic.persistablePopup(entry, imagesDir)
     var command = ["bash", "-c",
       "mkdir -p \"$1\" \"$5\" || exit 0\n" +
+      guardDirScript +
+      "guard_dir \"$1\" && guard_dir \"$5\" || exit 0\n" +
       "hist=\"$1\" limit=\"$2\" name=\"$3\" json=\"$4\" imgs=\"$5\"\n" +
       "shift 5\n" +
       copyImagesScript +
-      "printf '%s\\n' \"$json\" > \"$hist/$name\" || exit 0\n" +
+      // Same exclusive-temp/rename discipline as persistPopupFile.
+      "tmp=\"$hist/json.$$.$RANDOM$RANDOM.tmp\"\n" +
+      "printf '%s\\n' \"$json\" | dd of=\"$tmp\" bs=65536 oflag=nofollow conv=excl,fsync status=none 2>/dev/null || { rm -f -- \"$tmp\"; exit 0; }\n" +
+      "mv -f -- \"$tmp\" \"$hist/$name\" || exit 0\n" +
       trimHistoryScript, "--",
       historyDir,
       String(historyLimit),
@@ -762,8 +820,7 @@ Item {
 
   function startHistoryModelRead() {
     service.historyModelReadQueued = false
-    historyModelProc.command = ["bash", "-c",
-      "awk 1 \"$1\"/*.json 2>/dev/null || true", "--", historyDir]
+    historyModelProc.command = ["bash", "-c", readJsonDirScript, "--", historyDir]
     historyModelProc.running = true
   }
 
@@ -801,17 +858,21 @@ Item {
   }
 
   // A restart can kill a queued job between its cp and its JSON write,
-  // leaving copies no JSON-derived cleanup can name. Swept at startup,
-  // through the queue so in-flight copies aren't mistaken for orphans.
+  // leaving copies no JSON-derived cleanup can name — and now also between
+  // an exclusive temp's create and its rename. Swept at startup, through
+  // the queue so in-flight files aren't mistaken for orphans. Temp names
+  // are prefix-scoped so the sweep can't touch anything else in the shared
+  // state dir.
   function sweepOrphanImages() {
     enqueuePopupFileJob(["bash", "-c",
+      "rm -f -- \"$1\"/json.*.tmp \"$2\"/json.*.tmp \"$4\"/settings.*.tmp\n" +
       "for img in \"$3\"/*; do\n" +
       "  [[ -e $img ]] || continue\n" +
       "  [[ $img == *.tmp ]] && { rm -f -- \"$img\"; continue; }\n" +
       "  stem=\"${img##*/}\"\n" +
       "  stem=\"${stem%-*}\"\n" +
       "  [[ -e $1/$stem.json || -e $2/$stem.json ]] || rm -f \"$img\"\n" +
-      "done", "--", popupStateDir, historyDir, imagesDir])
+      "done", "--", popupStateDir, historyDir, imagesDir, stateDir])
   }
 
   Process {
@@ -848,8 +909,7 @@ Item {
 
   function startHistoryRead() {
     service.historyReadQueued = false
-    readHistoryProc.command = ["bash", "-c",
-      "awk 1 \"$1\"/*.json 2>/dev/null || true", "--", historyDir]
+    readHistoryProc.command = ["bash", "-c", readJsonDirScript, "--", historyDir]
     readHistoryProc.running = true
   }
 
@@ -984,18 +1044,26 @@ Item {
 
   // ---------------------------------------------------- settings persistence
 
-  FileView {
-    id: settingsFile
-    path: service.settingsPath
-    watchChanges: false
-    atomicWrites: true
-    printErrors: false
-    onLoaded: service.loadSettings(text())
-    // First-run: the file doesn't exist yet. Without this branch,
-    // `settingsLoaded` stays false forever and `scheduleSettingsSave` becomes
-    // a no-op — so the file is never created and the DND preference vanishes
-    // on shell restart.
-    onLoadFailed: service.loadSettings("")
+  // Settings go through the same hardened I/O as every other state file —
+  // FileView would open the predictable path directly, following a planted
+  // symlink or parking its read on a planted FIFO. A missing file (first
+  // run) reads as empty output, which loadSettings handles.
+  Process {
+    id: settingsReadProc
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: service.loadSettings(text)
+    }
+  }
+
+  function startSettingsRead() {
+    settingsReadProc.command = ["bash", "-c",
+      guardDirScript +
+      "guard_dir \"$1\" || exit 0\n" +
+      "dd if=\"$2\" bs=65536 count=1 iflag=nofollow,nonblock status=none 2>/dev/null\n" +
+      "exit 0", "--", stateDir, settingsPath]
+    settingsReadProc.running = true
   }
 
   Timer {
@@ -1013,9 +1081,8 @@ Item {
   property bool settingsLoaded: false
 
   function loadSettings(raw) {
-    // FileView can fire onLoaded more than once during startup — the implicit
-    // preload when `path` resolves, plus the explicit `settingsFile.reload()`
-    // in Component.onCompleted can both end up calling here.
+    // Guard against ever being called twice — hydration must not run again
+    // once a later save could be in flight.
     if (service.settingsLoaded) return
 
     var parsed = NotificationLogic.parseSettings(raw)
@@ -1035,22 +1102,32 @@ Item {
   }
 
   function flushSettings() {
-    settingsFile.setText(JSON.stringify({ version: 3, dnd: persisted.doNotDisturb }, null, 2) + "\n")
+    // Through the serialized queue with the exclusive-temp/rename discipline:
+    // the settings file's predictable name is only ever the target of a
+    // rename, never of an open. The temp lands in the shared omarchy state
+    // dir, so it carries a recognizable prefix for the startup sweep.
+    enqueuePopupFileJob(["bash", "-c",
+      guardDirScript +
+      "guard_dir \"$1\" || exit 0\n" +
+      "tmp=\"$1/settings.$$.$RANDOM$RANDOM.tmp\"\n" +
+      "if printf '%s\\n' \"$3\" | dd of=\"$tmp\" bs=65536 oflag=nofollow conv=excl,fsync status=none 2>/dev/null; then\n" +
+      "  mv -f -- \"$tmp\" \"$2\"\n" +
+      "else rm -f -- \"$tmp\"; fi", "--",
+      stateDir, settingsPath,
+      JSON.stringify({ version: 3, dnd: persisted.doNotDisturb }, null, 2)])
   }
 
   Component.onCompleted: {
     ensureDirsProc.running = true
-    // Once mkdir has had a tick, load the existing settings file. FileView
-    // surfaces an empty string when the file doesn't exist; loadSettings
-    // handles that path.
+    // Once mkdir has had a tick, load the existing settings file. The
+    // bounded read surfaces an empty string when the file doesn't exist;
+    // loadSettings handles that path.
     Qt.callLater(function() {
-      settingsFile.reload()
+      startSettingsRead()
       // Re-show popups that were on screen when the previous shell died.
-      // The glob-through-bash tolerates a missing/empty dir (first run).
-      // awk 1 (not cat) so a torn file missing its trailing newline can't
-      // glue itself onto the next file and take a valid popup down with it.
-      restorePopupsProc.command = ["bash", "-c",
-        "awk 1 \"$1\"/*.json 2>/dev/null || true", "--", service.popupStateDir]
+      // The bounded reader tolerates a missing/empty dir (first run) and
+      // keeps torn, planted, or oversized files from reaching the parser.
+      restorePopupsProc.command = ["bash", "-c", service.readJsonDirScript, "--", service.popupStateDir]
       restorePopupsProc.running = true
       // Safe beside the restore read: it only re-persists entries whose
       // JSON exists, exactly the images the sweep keeps.
