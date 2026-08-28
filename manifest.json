@@ -3,7 +3,7 @@
   "id": "apurva.notifications",
   "name": "My Notifications",
   "version": "1.2.0",
-  "author": "Omarchy",
+  "author": "Apurva Saraiya",
   "description": "Notification daemon, popups, DND, history, and notification center",
   "kinds": [
     "service",

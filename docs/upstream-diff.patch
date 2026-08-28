@@ -1,17 +1,19 @@
-diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/notifications/manifest.json ./manifest.json
+Only in /home/apurva/dev/omarchy-notification-center: LICENSE
+diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/notifications/manifest.json /home/apurva/dev/omarchy-notification-center/manifest.json
 --- /usr/share/omarchy/shell/plugins/notifications/manifest.json	2026-08-27 23:17:33.000000000 +0530
-+++ ./manifest.json	2026-08-28 10:55:37.922120747 +0530
++++ /home/apurva/dev/omarchy-notification-center/manifest.json	2026-08-28 13:26:55.359015754 +0530
 @@ -1,15 +1,26 @@
  {
    "schemaVersion": 1,
 -  "id": "omarchy.notifications",
 -  "name": "Notifications",
 -  "version": "1.0.0",
+-  "author": "Omarchy",
+-  "description": "Notification daemon, popups, DND, and history",
 +  "id": "apurva.notifications",
 +  "name": "My Notifications",
 +  "version": "1.2.0",
-   "author": "Omarchy",
--  "description": "Notification daemon, popups, DND, and history",
++  "author": "Apurva Saraiya",
 +  "description": "Notification daemon, popups, DND, history, and notification center",
    "kinds": [
 -    "service"
@@ -34,11 +36,11 @@ diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/noti
 +    "clonedFrom": "omarchy.notifications"
    }
  }
-Only in .: NotificationCenter.qml
-Only in .: README.md
-diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/notifications/Service.qml ./Service.qml
+Only in /home/apurva/dev/omarchy-notification-center: NotificationCenter.qml
+Only in /home/apurva/dev/omarchy-notification-center: README.md
+diff -ru '--exclude=.git' '--exclude=docs' /usr/share/omarchy/shell/plugins/notifications/Service.qml /home/apurva/dev/omarchy-notification-center/Service.qml
 --- /usr/share/omarchy/shell/plugins/notifications/Service.qml	2026-08-27 23:17:33.000000000 +0530
-+++ ./Service.qml	2026-08-28 10:55:37.086112398 +0530
++++ /home/apurva/dev/omarchy-notification-center/Service.qml	2026-08-28 10:55:37.086112398 +0530
 @@ -16,6 +16,7 @@
  
    // Injected by omarchy-shell (the first-party service loader).

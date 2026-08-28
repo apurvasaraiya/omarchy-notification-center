@@ -2,9 +2,12 @@
 
 A notification center for the [Omarchy](https://omarchy.org/) shell: a bell in
 the bar that opens a panel of notification history, with per-entry delete and
-a clear-all button. History stays until you remove it by hand.
+a clear-all button. History stays until you remove it by hand — clicking an
+entry jumps to the sending app (relaunching it if it's closed) and clears it.
 
-Built 2026-08-27 against omarchy `4.0.0.r1842.g9d02bb0-1`.
+![Notification center panel](docs/panel.png)
+
+Built and verified against omarchy `4.0.0.r1849.g83881e9-1` (August 2026).
 
 ## What it is, honestly
 
@@ -131,16 +134,23 @@ clone keeps all of that machinery and changes:
 ## Install
 
 ```bash
-git clone <this repo> ~/dev/omarchy-notification-center
-ln -s ~/dev/omarchy-notification-center ~/.config/omarchy/plugins/apurva.notifications
+omarchy plugin add https://github.com/apurvasaraiya/omarchy-notification-center.git --enable
 ```
 
-Then add the plugin to `~/.config/omarchy/shell.json`:
-`{"id": "apurva.notifications"}` in both `plugins[]` and `bar.layout.right`,
-and `"omarchy.notifications"` in `disabledPlugins[]`. On the original machine
-`omarchy plugin clone omarchy.notifications` wrote those entries; on a fresh
-machine add them by hand (or run the clone command first and replace the
-directory it creates with the symlink). Finish with `omarchy restart shell`.
+Enabling asks where in the bar the bell should go, and — because the manifest
+declares `clonedFrom: omarchy.notifications` — the registry swaps the stock
+notification daemon out automatically (`disabledPlugins` plus the restore
+bookkeeping in `shell.json`). Disabling or removing the plugin restores the
+stock daemon the same way.
+
+For development, install as a symlink instead so edits land live:
+
+```bash
+git clone https://github.com/apurvasaraiya/omarchy-notification-center.git ~/dev/omarchy-notification-center
+ln -s ~/dev/omarchy-notification-center ~/.config/omarchy/plugins/apurva.notifications
+omarchy plugin enable apurva.notifications
+omarchy restart shell
+```
 
 ## Uninstall
 
@@ -177,3 +187,10 @@ regenerate the patch:
 diff -ru --exclude=.git --exclude=docs \
   /usr/share/omarchy/shell/plugins/notifications . > docs/upstream-diff.patch
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE). Substantial portions are derived from
+[Omarchy](https://github.com/basecamp/omarchy) (MIT, © David Heinemeier
+Hansson): the plugin is a clone of the built-in `omarchy.notifications`
+plugin with the notification center added on top.
