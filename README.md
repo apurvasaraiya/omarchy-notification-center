@@ -41,10 +41,26 @@ footprint:
 - Left-click the bell: open or close the panel.
 - Hover a card, click the ✕: delete that one entry (file, image copies, row).
 - Clear all: empty the whole history.
-- Click a card: focus the sending app's window.
+- Click a card: jump to the sending app's window, relaunching the app if it
+  was closed. The entry leaves history only when that worked; when the app
+  can't be found at all, the entry stays put.
+- Clicking a toast behaves the same way (default action, else focus, else
+  relaunch) and archives the toast to history as before.
 - Right-click the bell: toggle Do Not Disturb. The bell shows a slashed glyph
-  while DND is on.
+  while DND is on. The stock silence button in the middle of the bar keeps
+  working too (see "Changes vs stock").
 - The panel refreshes itself while open when new notifications get archived.
+
+How much history is kept is configurable on the widget's `shell.json` bar
+entry (default: the stock 10):
+
+```json
+{ "id": "apurva.notifications", "historyLimit": 50 }
+```
+
+The shell picks up `shell.json` edits live. Lowering the limit trims the
+on-disk history as soon as the new value lands; raising it applies to new
+notifications from then on.
 
 Toasts, DND rules, and the stock keybindings (Super+comma family) behave
 exactly as before. Super+Shift+Alt+comma still replays the last 10 entries as
@@ -73,10 +89,26 @@ The stock plugin already persisted every notification to
 clone keeps all of that machinery and changes:
 
 - `Service.qml`
-  - `historyLimit` 10 → 200. Retention is manual-clear now; the cap only
-    stops the state dir from growing forever.
-  - New `replayLimit: 10` so the toast replay keeps its old size instead of
-    inheriting the raised cap.
+  - `historyLimit` is writable now (still defaulting to the stock 10); the
+    bar widget pushes the user's `historyLimit` setting over it, and a
+    lowered limit trims the history directory right away instead of waiting
+    for the next archive.
+  - New `replayLimit: 10` so the toast replay keeps its old size even when
+    the user raises the history cap.
+  - A small DND bridge object is registered under the stock
+    `omarchy.notifications` service id. The bar's silence indicator resolves
+    its service with `firstPartyServiceFor("omarchy.notifications")`, which —
+    unlike `summon`/`toggle`/`call` — does not route through
+    `PluginRegistry.resolveEnabledId()`, so enabling the clone left that
+    button dead. The bridge only exposes `doNotDisturb`/`setDoNotDisturb`
+    and re-registers itself whenever a plugin rescan sweeps it away. (The
+    real fix belongs upstream: `serviceFor` should resolve clones like the
+    other entry points do.)
+  - `focusApp` falls back to launching the sender's desktop entry (resolved
+    via `DesktopEntries.heuristicLookup` from the app name, then the icon
+    name) when no window matches, using the same `uwsm-app -- gtk-launch`
+    path as the app launcher. It also reports back whether focus-or-launch
+    worked, which is what lets the panel keep unactionable entries.
   - New `historyModel` (a ListModel on the service, shared by every
     monitor's panel), filled by a directory read that goes through the same
     serialized file-job queue as all other history mutations, so reads are

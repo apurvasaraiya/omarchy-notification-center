@@ -16,6 +16,7 @@ Item {
 
   // Injected by omarchy-shell (the first-party service loader).
   property var shell: null
+  property var manifest: null
 
   property string omarchyPath: Quickshell.env("OMARCHY_PATH")
   readonly property string home: Quickshell.env("HOME")
@@ -83,6 +84,62 @@ Item {
     persisted.doNotDisturb = !!value
   }
 
+  // ------------------------------------------------- stock silence button
+  //
+  // The bar's silence indicator (bar/indicators/Dnd.qml in the shell) finds
+  // its service with firstPartyServiceFor("omarchy.notifications") — a bare
+  // map lookup. Unlike summon/toggle/call, serviceFor does not route through
+  // PluginRegistry.resolveEnabledId(), so with this clone enabled (and the
+  // stock plugin therefore disabled) that lookup returns null and the button
+  // goes dead. Until serviceFor learns clone resolution upstream, park a
+  // bridge under the stock id so the indicator finds a working DND toggle.
+  //
+  // Only ever the bridge, never `service` itself: the shell's _syncServices
+  // destroys whatever sits under a disabled plugin's id on every plugin
+  // rescan, and that destroy must cost nothing but the bridge. The typed
+  // property nulls itself when it happens, and stockServiceSlot — whose
+  // binding re-runs on every _services reassignment — retriggers the
+  // registration.
+  readonly property string cloneSourceId:
+    manifest && manifest.omarchy ? String(manifest.omarchy.clonedFrom || "") : ""
+  property QtObject dndBridge: null
+
+  Component {
+    id: dndBridgeComponent
+    QtObject {
+      readonly property bool doNotDisturb: service.doNotDisturb
+      function setDoNotDisturb(value) { service.setDoNotDisturb(value) }
+    }
+  }
+
+  readonly property var stockServiceSlot:
+    shell && cloneSourceId ? shell.serviceFor(cloneSourceId) : null
+  onStockServiceSlotChanged: Qt.callLater(registerDndBridge)
+  onCloneSourceIdChanged: Qt.callLater(registerDndBridge)
+  onShellChanged: Qt.callLater(registerDndBridge)
+
+  function registerDndBridge() {
+    if (!shell || !shell._services || !cloneSourceId) return
+    // Never clobber a real instance — the stock service being present means
+    // the clone is on its way out (or misconfigured to run beside it).
+    if (shell._services[cloneSourceId]) return
+    if (!dndBridge) dndBridge = dndBridgeComponent.createObject(service)
+    var next = ({})
+    for (var k in shell._services) next[k] = shell._services[k]
+    next[cloneSourceId] = dndBridge
+    shell._services = next
+  }
+
+  Component.onDestruction: {
+    // Leave nothing dangling under the stock id: a dead bridge there would
+    // block ensureService from ever loading the re-enabled stock plugin.
+    if (!shell || !shell._services || !dndBridge) return
+    if (shell._services[cloneSourceId] !== dndBridge) return
+    var next = ({})
+    for (var k in shell._services) if (k !== cloneSourceId) next[k] = shell._services[k]
+    shell._services = next
+  }
+
   // popupModel feeds the on-screen toast stack — the only model the service
   // keeps. Everything a toast leaves behind lives on disk under historyDir.
   //
@@ -91,11 +148,21 @@ Item {
   property alias popupModel: popupModel
   ListModel { id: popupModel }
 
-  // How many notifications the history directory keeps. Raised from the
-  // stock 10 so the notification center preserves history until it is
-  // cleared by hand; the cap only exists so the state dir can't grow
-  // without bound.
-  readonly property int historyLimit: 200
+  // How many notifications the history directory keeps. Defaults to the
+  // stock 10; the notification center widget pushes the user's
+  // "historyLimit" setting from its shell.json bar entry over it (see
+  // NotificationCenter.qml), which is also why this is writable.
+  property int historyLimit: 10
+
+  // A lowered limit would otherwise leave the directory over-full until the
+  // next archive happens to trim it — trim right away instead, so a changed
+  // setting takes effect without waiting for notification traffic.
+  onHistoryLimitChanged: {
+    enqueuePopupFileJob(["bash", "-c",
+      "hist=\"$1\" limit=\"$2\" imgs=\"$3\"\n" + trimHistoryScript, "--",
+      historyDir, String(historyLimit), imagesDir])
+    historyMutated()
+  }
 
   // How many history entries the `showHistory` toast replay puts on screen.
   // Kept at the stock 10 — replaying historyLimit toasts would flood the
@@ -397,24 +464,74 @@ Item {
     }
     // Chat apps (Slack, Discord, Vesktop, etc.) rarely register a "default"
     // libnotify action — they just expect clicking the notification to
-    // focus their window. Fall back to focusing the sending app by class so
-    // that click-to-jump actually works.
+    // focus their window. Fall back to focusing the sending app by class
+    // (relaunching it if it's gone) so that click-to-jump actually works.
     if (!invoked) focusApp(entry)
     dismissPopup(index)
   }
 
   // Try to focus an existing Hyprland window matching the notification's
-  // sender. The helper handles case-insensitive class matching.
-  function focusApp(entry) {
-    if (!entry || !entry.app) return
+  // sender (the helper matches window class case-insensitively); when none
+  // exists — the app was closed since it notified — fall back to launching
+  // its desktop entry. `done(handled)` reports whether either step worked,
+  // so the notification center can decide whether the entry was dealt with.
+  property var focusAppDone: null
+  property string focusAppName: ""
+  property string focusAppIcon: ""
+
+  function focusApp(entry, done) {
+    var app = entry && entry.app ? String(entry.app) : ""
+    if (!app || focusAppProc.running) {
+      if (done) done(false)
+      return
+    }
+    focusAppName = app
+    focusAppIcon = entry.appIcon ? String(entry.appIcon) : ""
+    focusAppDone = done || null
     focusAppProc.command = [
-      service.omarchyPath + "/bin/omarchy-hyprland-focus-app",
-      String(entry.app)
-    ]
+      service.omarchyPath + "/bin/omarchy-hyprland-focus-app", app]
     focusAppProc.running = true
   }
 
-  Process { id: focusAppProc; running: false }
+  Process {
+    id: focusAppProc
+    running: false
+    onExited: function(exitCode) {
+      var done = service.focusAppDone
+      service.focusAppDone = null
+      // Non-zero means no window matched — the sender is not running.
+      var handled = exitCode === 0
+        || service.launchApp(service.focusAppName, service.focusAppIcon)
+      if (done) {
+        try {
+          done(handled)
+        } catch (e) {
+          console.warn("notifications: focus-app callback failed:", e)
+        }
+      }
+    }
+  }
+
+  // Resolve the sender to a desktop entry and launch it. Notifications carry
+  // a human brand name ("Discord") in app_name while appIcon often holds the
+  // desktop id — try both. Launching through uwsm-app + gtk-launch mirrors
+  // the app launcher (AppLibrary.launch): a scope under app-graphical.slice,
+  // gtk-launch as the desktop-entry resolver.
+  function launchApp(appName, appIcon) {
+    var entry = null
+    try {
+      var name = String(appName || "")
+      if (name) entry = DesktopEntries.heuristicLookup(name)
+      var icon = String(appIcon || "")
+      if (!entry && icon && icon.indexOf("/") === -1)
+        entry = DesktopEntries.heuristicLookup(icon)
+    } catch (e) {
+      entry = null
+    }
+    if (!entry || !entry.id) return false
+    Util.execDetached("uwsm-app -- gtk-launch " + Util.shellQuote(entry.id + ".desktop"))
+    return true
+  }
 
   Process {
     id: ensureDirsProc

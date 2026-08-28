@@ -24,6 +24,25 @@ Panel {
   readonly property bool dnd: service ? service.doNotDisturb : false
   readonly property int historyCount: service && service.historyModel ? service.historyModel.count : 0
 
+  // The widget's shell.json bar entry is the user's config surface: set
+  // "historyLimit" on it to change how much history the daemon keeps —
+  //   { "id": "apurva.notifications", "historyLimit": 50 }
+  // Defaults to the stock 10. Pushed to the service rather than bound,
+  // because the service owns the on-disk trim and must keep a sane default
+  // when the bell isn't in the bar.
+  readonly property int configuredHistoryLimit: {
+    var v = settings ? Number(settings.historyLimit) : NaN
+    return isFinite(v) && v >= 1 ? Math.min(1000, Math.round(v)) : 10
+  }
+  onConfiguredHistoryLimitChanged: pushHistoryLimit()
+  onServiceChanged: pushHistoryLimit()
+  Component.onCompleted: pushHistoryLimit()
+
+  function pushHistoryLimit() {
+    if (service && service.historyLimit !== configuredHistoryLimit)
+      service.historyLimit = configuredHistoryLimit
+  }
+
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
@@ -180,8 +199,21 @@ Panel {
 
             // ✕ deletes this entry from history (file + image copies + row).
             onCloseRequested: if (root.service) root.service.deleteHistoryEntry(rowSlot.timestamp, rowSlot.originalId)
-            // The sender is long gone, so a click can only jump to its window.
-            onCardClicked: if (root.service) root.service.focusApp({ app: rowSlot.app })
+            // Click = act on the notification: jump to the sender's window,
+            // relaunching the app if it's gone. The entry leaves history only
+            // when that worked — clearing a notification whose action failed
+            // would swallow it silently. Identity is captured up front: the
+            // delegate can be recycled before the async focus/launch answers.
+            onCardClicked: {
+              if (!root.service) return
+              var ts = rowSlot.timestamp
+              var oid = rowSlot.originalId
+              root.service.focusApp({ app: rowSlot.app, appIcon: rowSlot.appIcon }, function(handled) {
+                if (!handled || !root.service) return
+                root.service.deleteHistoryEntry(ts, oid)
+                root.close()
+              })
+            }
           }
 
           // Quiet received-at label. It sits where the card's hover ✕
